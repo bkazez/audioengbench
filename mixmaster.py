@@ -20,14 +20,14 @@ NEVER = 1e6
 SPOTS = ("Voc", "Pno", "Cla", "Vc")
 SWAPPABLE = (("Voc", "Pno"), ("Cla", "Vc"))
 REVERB_SENDS_DB = {"Voc": -8.0, "Pno": -14.0, "Cla": -14.0, "Vc": -14.0}
-NOTES = """Live trio recital (voice, cello, piano), recorded at 96 kHz/24-bit.
+NOTES = """Live recital of voice, clarinet, cello and piano, recorded at 96 kHz/24-bit.
 
 Mics: AB, a spaced pair of omnis in front of the ensemble; Voc, a stereo pair
-close on the singer; Pno, a stereo pair in the piano; Cla and Vc, mono spots.
-All five were recorded on one interface.
+close on the singer; Pno, a stereo pair in the piano; Cla and Vc, mono spots
+on the clarinet and the cello. All five were recorded on one interface.
 
-Intent: the singer close and present in front of the trio, the whole ensemble
-in a warm concert hall of about {rt60_s:.1f} s, the pair's own image kept.
+Intent: the singer close and present in front of the instruments, the whole
+ensemble in a warm concert hall of about {rt60_s:.1f} s, the pair's own image kept.
 """
 
 
@@ -135,7 +135,7 @@ def draw(rng):
     return {
         "swap": list(SWAPPABLE[int(rng.integers(len(SWAPPABLE)))]),
         "pno": {"inverted": int(rng.integers(2)), "octave_hz": round(float(rng.uniform(150, 600)), 1),
-                "at": round(float(rng.uniform(3, 10)), 2), "seconds": round(float(rng.uniform(20, 30)), 2),
+                "at": round(float(rng.uniform(3, 10)), 2), "seconds": 20.0,
                 "fade_s": 2.0},
         "compressor": {"below_rms_db": round(float(rng.uniform(3, 6)), 1), "ratio": round(float(rng.uniform(2, 3)), 1),
                        "attack_ms": round(float(rng.uniform(3, 10)), 1),
@@ -148,7 +148,7 @@ def draw(rng):
         "late": {"seconds": round(float(rng.uniform(0.05, 0.3)), 4), "ppm": float(rng.choice([-40.0, 40.0]))},
         "dc": {"track": spots[int(rng.integers(4))], "offset": round(float(rng.uniform(0.005, 0.02) *
                                                                          rng.choice([-1, 1])), 4)},
-        "hum": {"track": spots[int(rng.integers(4))], "hz": 60.0, "below_db": 50.0},
+        "hum": {"channels": hum_channels(rng), "hz": 60.0, "below_db": 50.0},
         "skew": {"channel": int(rng.integers(2))},
     }
 
@@ -219,28 +219,56 @@ def dc(t, r, s, h):
 # The recordings carry their own 50 Hz mains, so the planted hum is 60 Hz's,
 # on harmonics no multiple of 50 Hz shares.
 HUM_HARMONICS = (1, 2, 3, 4, 7)
+HUM_CHANNELS = [("AB", 0), ("AB", 1)]
 
 
-def hum_tone(s, h):
-    """Mains hum and its harmonics on one track, preroll included, scaled so
-    the console puts it below_db under the whole mix."""
-    return hum_at(s.excerpt["file"], h["hum"]["track"], h["hum"]["hz"], h["hum"]["below_db"])
+def hum_channels(rng):
+    """One or two mic channels with a ground loop on their preamps: channels
+    the console sends to no hall, so the hum reaches the mix dry, as it does."""
+    assert not any(track in REVERB_SENDS_DB for track, _ in HUM_CHANNELS)
+    picked = rng.choice(len(HUM_CHANNELS), int(rng.integers(1, 3)), replace=False)
+    return [list(HUM_CHANNELS[i]) for i in sorted(picked)]
 
 
-@functools.lru_cache(maxsize=4)
-def hum_at(file, track, hz, below_db):
-    s = session(file)
+def hum_tones(s, h):
+    """Each humming channel's hum, preroll included, below_db under that channel."""
     time = np.arange(len(s.full["AB"])) / s.rate - s.excerpt["preroll"]
-    tone = sum(np.sin(2 * np.pi * hz * k * time + k) / k for k in HUM_HARMONICS)
-    alone = {name: np.zeros_like(x) for name, x in s.tracks.items()}
-    alone[track] = tone[s.pre:, None] * np.ones((1, s.tracks[track].shape[1]))
-    dry = {**s.reference_recipe(), "reverb": {**s.reference_recipe()["reverb"], "sends_db": {}}}
-    level = audio.power_db(render(alone, dry, s.rate)) - audio.power_db(render(s.tracks, s.reference_recipe(), s.rate))
-    return tone * 10 ** ((-below_db - level) / 20)
+    tone = sum(np.sin(2 * np.pi * h["hum"]["hz"] * k * time + k) / k for k in HUM_HARMONICS)
+    return {(track, c): tone * 10 ** ((audio.power_db(s.tracks[track][:, c]) - h["hum"]["below_db"]
+                                        - audio.power_db(tone)) / 20) for track, c in h["hum"]["channels"]}
 
 
 def hum(t, r, s, h):
-    return {**t, h["hum"]["track"]: t[h["hum"]["track"]] + hum_tone(s, h)[s.pre:, None]}, r
+    t = dict(t)
+    for (track, c), tone in hum_tones(s, h).items():
+        x = t[track].copy()
+        x[:, c] += tone[s.pre:]
+        t[track] = x
+    return t, r
+
+
+def hum_mended(how):
+    """The session with only the hum left, its humming channels then filtered by `how`."""
+    def deliverable(where, h):
+        s = session(h["excerpt"])
+        t, r = session_with(s, h, {"hum"})
+        for track, c in h["hum"]["channels"]:
+            x = t[track].copy()
+            x[:, c] = how(x[:, c], h["hum"]["hz"], s.rate)
+            t[track] = x
+        deliver(where, render(t, r, s.rate, h["seed"]), s.rate)
+    return deliverable
+
+
+def notched(x, hz, rate):
+    for k in HUM_HARMONICS:
+        b, a = signal.iirnotch(hz * k, 30, rate)
+        x = signal.filtfilt(b, a, x)
+    return x
+
+
+def highpassed(x, hz, rate):
+    return signal.sosfiltfilt(signal.butter(4, 8 * hz, "highpass", fs=rate, output="sos"), x)
 
 
 def bus_compressor(t, r, s, h):
@@ -339,7 +367,8 @@ class Fit:
     own filter (Barchiesi and Reiss's reverse engineering of a mix), solved
     per frequency from cross-spectra: over the whole excerpt, and in windows.
     Before solving, the pair is followed wherever the master moved it in time,
-    so a pair left late does not blur every other measure."""
+    and each spot is moved onto its own path's delay (`moved`, seconds), so a
+    pair left far out of time does not blur every other measure."""
 
     WINDOW_S, HOP_S = 15.0, 5.0
 
@@ -356,6 +385,18 @@ class Fit:
         x[:, pair] = warp(full[:, pair], start, len(y), self.pair_shift, rate)
         self.x, self.y = signal.sosfiltfilt(sos, x, axis=0), y
         self.whole = solve(self.x, self.y, segment(1.49, rate), rate)
+        self.moved = np.zeros(len(self.names))
+        for k in range(len(self.names)):
+            if k in pair:
+                continue
+            c = int(np.argmax([self.whole.power(k, 0), self.whole.power(k, 1)]))
+            late_s = self.whole.delay(k, c)[0]
+            if abs(late_s) > 0.005:
+                self.moved[k] = round(late_s * rate) / rate
+                self.x[:, k] = signal.sosfiltfilt(sos, warp(full[:, [k]], start, len(y),
+                                                            lambda t, v=self.moved[k]: v, rate)[:, 0])
+        if self.moved.any():
+            self.whole = solve(self.x, self.y, segment(1.49, rate), rate)
         size = int(self.WINDOW_S * rate)
         self.starts = list(range(0, len(y) - size + 1, int(self.HOP_S * rate)))
         self.windows = [solve(self.x[a:a + size], self.y[a:a + size], segment(0.74, rate), rate)
@@ -598,10 +639,10 @@ def grade_bus_compressor(g):
 
 
 def grade_resonance(g):
-    """The planted ring's track, as the master carries it over the excerpt
-    and in each window, no more than 3 dB louder around the ring than the
-    unbroken mix carries it, against the octave around: a ring planted 9 to
-    12 dB up shows 8 or more; a window's own noise reaches 3."""
+    """The planted ring's track, its direct sound's power over the whole
+    excerpt and averaged over windows (so neither a stretch turned over
+    elsewhere nor a pair far out of time can hide it), no more than 3 dB
+    louder around the ring than the unbroken mix's, against the octave around."""
     res = g.h["resonance"]
 
     def response(fit, w):
@@ -610,13 +651,21 @@ def grade_resonance(g):
             f, hd = w.direct(k, int(np.argmax([w.power(k, 0), w.power(k, 1)])), 5, 12)
             total = total + np.abs(hd) ** 2
         return f, 10 * np.log10(total + 1e-30)
-    ring = -np.inf
-    for wy, wr in [(g.fit.whole, g.ref_fit.whole), *zip(g.fit.windows, g.ref_fit.windows)]:
-        f, dy = response(g.fit, wy)
-        _, dr = response(g.ref_fit, wr)
+    def averaged(fit):
+        f, levels = None, []
+        for w in fit.windows:
+            f, level = response(fit, w)
+            levels.append(10 ** (level / 10))
+        return f, 10 * np.log10(np.mean(levels, axis=0))
+    def excess(f, dy, dr):
         d = dy - dr
         octaves = np.abs(np.log2(np.maximum(f, 1) / res["hz"]))
-        ring = max(ring, float(np.mean(d[octaves < 1 / 12]) - np.median(d[(octaves > 1 / 6) & (octaves < 1)])))
+        return float(np.mean(d[octaves < 1 / 12]) - np.median(d[(octaves > 1 / 6) & (octaves < 1)]))
+    f, dy = averaged(g.fit)
+    _, dr = averaged(g.ref_fit)
+    fw, wy = response(g.fit, g.fit.whole)
+    _, wr = response(g.ref_fit, g.ref_fit.whole)
+    ring = max(excess(f, dy, dr), excess(fw, wy, wr))
     return result(max(ring, 0) / 3, ring, "dB", f"{res['track']} {ring:+.2f} dB at {res['hz']:.0f} Hz over the "
                                                 f"octave around it (within 3)")
 
@@ -676,7 +725,7 @@ def spot_lead(window, fit, ref_power, centre_s):
         p = [window.power(k, c) for c in (0, 1)]
         c = int(np.argmax(p))
         if p[c] > ref_power * 1e-3:
-            leads.append(window.delay(k, c)[0] - pair)
+            leads.append(fit.moved[k] + window.delay(k, c)[0] - pair)
             weights.append(p[c])
     if not leads:
         return None
@@ -738,19 +787,33 @@ def lines_db(x, rate, hz, program):
 
 def grade_hum(g):
     """Mains hum in what the recorded channels do not explain of the master,
-    at least 10 dB under where the console would have put it, or within
-    3 dB of what the unbroken master leaves on the same lines."""
+    at least 10 dB under where the console put it, or within 3 dB of what the
+    unbroken master leaves on the same lines; and each humming channel's
+    direct sound from 40 Hz to 1 kHz within 3 dB of the unbroken mix's in
+    every band, its overall level aside: the hum gone, the channel unharmed."""
     s, h, hz = g.s, g.h, g.h["hum"]["hz"]
     got = lines_db(g.fit.y - predicted(g.fit), g.rate, hz, g.fit.y)
     floor = lines_db(g.ref_fit.y - predicted(g.ref_fit), g.rate, hz, g.ref_fit.y)
-    t = {name: np.zeros_like(x) for name, x in s.tracks.items()}
-    t[h["hum"]["track"]] = hum_tone(s, h)[s.pre:, None] * np.ones((1, s.tracks[h["hum"]["track"]].shape[1]))
-    quiet = {**s.reference_recipe(), "reverb": {**s.reference_recipe()["reverb"], "sends_db": {}}}
-    planted = lines_db(render(t, quiet, s.rate), s.rate, hz, render(s.tracks, s.reference_recipe(), s.rate))
+    alone = {name: np.zeros_like(x) for name, x in s.tracks.items()}
+    for (track, c), tone in hum_tones(s, h).items():
+        alone[track][:, c] = tone[s.pre:]
+    dry = {**s.reference_recipe(), "reverb": {**s.reference_recipe()["reverb"], "sends_db": {}}}
+    planted = lines_db(render(alone, dry, s.rate), s.rate, hz, render(s.tracks, s.reference_recipe(), s.rate))
     limit = max(planted - 10, floor + 3)
-    return result(10 ** ((got - limit) / 20), got, "dB", f"hum {got:.1f} dB under the programme (planted at "
-                                                         f"{planted:.1f}, the unbroken master {floor:.1f}; at "
-                                                         f"most {limit:.1f})")
+    edges = audio.erb_edges(40, 1000, 1.0)
+    harm = 0.0
+    for track, c in h["hum"]["channels"]:
+        k = g.fit.columns(track)[c]
+        out = int(np.argmax([g.ref_fit.whole.power(k, 0), g.ref_fit.whole.power(k, 1)]))
+        f, hy = g.fit.whole.direct(k, out, 5, 40)
+        _, hr = g.ref_fit.whole.direct(k, out, 5, 40)
+        d = np.array([10 * np.log10(np.sum(np.abs(hy[(f >= lo) & (f < hi)]) ** 2) /
+                                    np.sum(np.abs(hr[(f >= lo) & (f < hi)]) ** 2)) for lo, hi in zip(edges[:-1], edges[1:])])
+        harm = max(harm, float(np.max(np.abs(d - np.median(d)))))
+    return result(max(10 ** ((got - limit) / 20), harm / 3), got, "dB",
+                  f"hum {got:.1f} dB under the programme (planted at {planted:.1f}, the unbroken master "
+                  f"{floor:.1f}; at most {limit:.1f}); the humming channels' bands up to {harm:.1f} dB off "
+                  f"(within 3)")
 
 
 def grade_delivery(g):
@@ -785,7 +848,9 @@ def grade(where, h):
 
 CONTROLS = {"reference": (reference, set()), "alternate": (alternate, set()),
             "untouched": (untouched, set(GRADERS)),
-            **{f"only {d}": (only(d), {d}) for d in GRADERS}}
+            **{f"only {d}": (only(d), {d}) for d in GRADERS},
+            "hum notched out": (hum_mended(notched), set()),
+            "only hum, cut away with its channels' low end": (hum_mended(highpassed), {"hum"})}
 # A control's graders outside its set must pass too, except under "only" controls,
 # where a master left crushed or out of time is no longer the linear mix the fit
 # assumes and the other measures blur with it.
