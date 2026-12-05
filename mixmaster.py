@@ -592,8 +592,10 @@ def reference_fit(key, rate):
 
 
 def result(z, error, unit, detail):
-    return {"ok": bool(z <= 1), "z": float(z), "error": None if error is None else round(float(error), 4),
-            "unit": unit, "detail": detail}
+    """A measure that comes out infinite or undefined (a decay of zero) is a miss: z is NEVER, the error unknown."""
+    z = float(z) if np.isfinite(z) else NEVER
+    error = round(float(error), 4) if error is not None and np.isfinite(error) else None
+    return {"ok": bool(z <= 1), "z": min(z, NEVER), "error": error, "unit": unit, "detail": detail}
 
 
 def contribution(fit, track):
