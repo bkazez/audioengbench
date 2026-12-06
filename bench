@@ -15,7 +15,7 @@
     bench export NAME DIR              results, hidden answers and transcripts, to publish
     bench publish NAME [URL]           one run, POSTed with $AUDIOENGBENCH_TOKEN, any task it skipped scored from URL's latest
     bench transcripts [LABEL [TASK INSTANCE]]  list, fetch or --upload transcripts in the production DB
-    bench audio --upload LABEL [--from DIR]    encode and upload delivered audio clips to the production DB
+    bench audio --upload LABEL [--from DIR]    upload original lossless audio to Continuo.fm and link in DB
     bench cut DOC OUT --mix ... --edits ...   the excerpts, from an arc document's takes and edits
 
 A side is a model (claude-opus-5-5, gemini-4-hydrogen-high, gpt-5.6-sol), run in
@@ -61,6 +61,9 @@ HELDOUT = Path(os.environ.get(
 )).expanduser()
 DEFAULT_URL = os.environ.get("AUDIOENGBENCH_URL", "https://bench.impulsearc.com/api/benchmark")
 TOKEN_FILE = Path("~/Projects/credentials/impulsearc/audioengbench-publish-token.txt").expanduser()
+CONTINUO_ENV = Path("~/Projects/continuo/.env.local").expanduser()
+CONTINUO_SHARE = os.environ.get("AUDIOENGBENCH_CONTINUO_SHARE", "audioengbench-results")
+CONTINUO_USER = os.environ.get("AUDIOENGBENCH_CONTINUO_USER", "benkazez")
 AGENT = {"User-Agent": "audioengbench"}  # the default Python-urllib is refused with 403
 TASKS = {"mix-master": mixmaster, "edit": editing}
 NEVER = mixmaster.NEVER
@@ -75,6 +78,20 @@ def publish_token():
     if TOKEN_FILE.exists():
         return TOKEN_FILE.read_text().strip()
     return None
+
+
+def continuo_config():
+    url = os.environ.get("CONTINUO_URL", "").strip()
+    tok = os.environ.get("CONTINUO_TOKEN", "").strip()
+    if (not url or not tok) and CONTINUO_ENV.exists():
+        for line in CONTINUO_ENV.read_text().splitlines():
+            if "=" in line and not line.strip().startswith("#"):
+                k, v = line.split("=", 1)
+                if k.strip() == "CONTINUO_URL" and not url:
+                    url = v.strip()
+                elif k.strip() == "CONTINUO_TOKEN" and not tok:
+                    tok = v.strip()
+    return (url.rstrip("/"), tok) if (url and tok) else (None, None)
 
 
 # --- scoring ---------------------------------------------------------------------
@@ -272,7 +289,7 @@ def sealed(cmd, hidden_from):
 
 def answers():
     repo = subprocess.run(["git", "-C", str(HERE), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
-    return [ROOT, HELDOUT.parent, TOKEN_FILE.parent, audio.CACHE, repo.stdout.strip() or HERE]
+    return [ROOT, HELDOUT.parent, TOKEN_FILE.parent, CONTINUO_ENV, audio.CACHE, repo.stdout.strip() or HERE]
 
 
 def upload_transcript(url, token, label, task, inst, split, raw):
@@ -490,44 +507,60 @@ def export(label, dest):
     return out
 
 
-def encode_clip(wav_path, seconds=45.0):
-    with tempfile.NamedTemporaryFile(suffix=".m4a", delete=False) as tmp:
-        out = Path(tmp.name)
-    try:
-        subprocess.run(
-            ["ffmpeg", "-y", "-v", "error", "-i", str(wav_path), "-t", str(seconds),
-             "-ar", "48000", "-ac", "2", "-c:a", "aac", "-b:a", "256k",
-             "-movflags", "+faststart", str(out)],
-            check=True,
+def upload_continuo_wav(continuo_url, continuo_token, share, wav_path, filename):
+    """Upload the actual original lossless WAV in 8 MB parts; Continuo converts WAV -> FLAC at original rate/depth."""
+    raw = Path(wav_path).read_bytes()
+    sha = hashlib.sha256(raw).hexdigest()
+    enc = urllib.parse.quote(filename, safe="")
+    part_bytes = 8 * 1024 * 1024
+    parts = max(1, (len(raw) + part_bytes - 1) // part_bytes)
+    auth = {**AGENT, "Authorization": f"Bearer {continuo_token}"}
+    for n in range(parts):
+        chunk = raw[n * part_bytes:(n + 1) * part_bytes]
+        req = urllib.request.Request(
+            f"{continuo_url}/api/v1/shares/{share}/upload/{enc}/parts/{n}",
+            data=chunk, method="PUT",
+            headers={**auth, "Content-Type": "application/octet-stream"},
         )
-        return out.read_bytes()
-    finally:
-        out.unlink(missing_ok=True)
-
-
-def upload_audio(url, token, label, task, data, content_type="audio/mp4"):
-    url = url.rstrip("/")
-    query = urllib.parse.urlencode({"label": label, "task": task})
+        with urllib.request.urlopen(req, timeout=180) as r:
+            r.read()
+    done = json.dumps({"parts": parts, "size": len(raw), "sha256": sha}).encode()
     req = urllib.request.Request(
-        f"{url}/audio?{query}",
-        data=data,
-        method="POST",
-        headers={**AGENT, "Authorization": f"Bearer {token}", "Content-Type": content_type},
+        f"{continuo_url}/api/v1/shares/{share}/upload/{enc}/complete",
+        data=done, method="POST",
+        headers={**auth, "Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req) as r:
+    with urllib.request.urlopen(req, timeout=180) as r:
         return json.loads(r.read())
 
 
-def publish_audio(label, url, token, src_dir=None):
+def publish_audio(label, url, token, src_dir=None, share=CONTINUO_SHARE):
+    c_url, c_tok = continuo_config()
+    if not c_url or not c_tok:
+        return {}
     base = Path(src_dir) if src_dir else (ROOT / label)
     uploaded = {}
+    continuo_url = f"{c_url}/{CONTINUO_USER}/{share}"
+    embed_url = f"{c_url}/embed/{CONTINUO_USER}/{share}?theme=dark"
     for task, mod in sorted(TASKS.items()):
         candidates = sorted((base / task).glob(f"*/session/{mod.DELIVER}")) if (base / task).exists() else []
         if not candidates:
             continue
-        clip = encode_clip(candidates[0])
-        res = upload_audio(url, token, label, task, clip)
-        uploaded[task] = res.get("bytes", len(clip))
+        names = []
+        for idx, wav_path in enumerate(candidates):
+            suffix = f" T{idx + 1} (seed {idx})" if len(candidates) > 1 else ""
+            fname = f"{label} ({task}){suffix}.wav"
+            res = upload_continuo_wav(c_url, c_tok, share, wav_path, fname)
+            names.append(res.get("filename", fname))
+        link = json.dumps({"label": label, "task": task, "continuo_url": continuo_url, "embed_url": embed_url}).encode()
+        req = urllib.request.Request(
+            f"{url.rstrip('/')}/audio",
+            data=link, method="POST",
+            headers={**AGENT, "Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req) as r:
+            r.read()
+        uploaded[task] = {"files": names, "embed_url": embed_url}
     return uploaded
 
 
