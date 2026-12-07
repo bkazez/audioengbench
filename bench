@@ -708,9 +708,10 @@ def _match_track_slug(run, date_label, tracks, used):
     return best_slug
 
 
-def _seed_takes(run_rows, task="mix-master", seed_stats=None):
+def _seed_takes(run_rows, task="mix-master", seed_stats=None, seed_logs=None):
     """Per-seed Task 1 metrics keyed by Continuo take label ('seed 0', ...)."""
     seed_stats = seed_stats or {}
+    seed_logs = seed_logs or {}
     by_seed = {}
     for r in run_rows or ():
         if r.get("task") == task:
@@ -736,6 +737,7 @@ def _seed_takes(run_rows, task="mix-master", seed_stats=None):
         est = False
         if not (isinstance(cost, (int, float)) and cost >= 0) and extra.get("cost_usd"):
             cost, est = extra["cost_usd"], True
+        log_href = seed_logs.get(i)
         takes[f"seed {i}"] = {
             "mix": f"{comp['score']:.2f}" if comp else "—",
             "edit": "—",
@@ -744,6 +746,7 @@ def _seed_takes(run_rows, task="mix-master", seed_stats=None):
             "time": _fmt_time(r0.get("wall_s")),
             "tokens": _fmt_tokens(tok),
             "cost": _fmt_cost(cost, estimated=est),
+            "log": {"text": "Log", "href": log_href} if log_href else "—",
         }
     return takes
 
@@ -757,10 +760,11 @@ def _task_scores(run):
     return {t: sum(v) / len(v) for t, v in by_task.items()}
 
 
-def build_continuo_table(summary, tracks, run_rows_by_label=None, transcript_stats=None):
+def build_continuo_table(summary, tracks, run_rows_by_label=None, transcript_stats=None, transcript_links=None):
     """Build Continuo's PUT /api/v1/shares/:slug/table payload from /api/benchmark data."""
     run_rows_by_label = run_rows_by_label or {}
     transcript_stats = transcript_stats or {}
+    transcript_links = transcript_links or {}
     series = summary.get("series") or summary.get("latest") or []
     task_keys = list((summary.get("tasks") or TASKS).keys())
     ranked = sorted(
@@ -787,14 +791,14 @@ def build_continuo_table(summary, tracks, run_rows_by_label=None, transcript_sta
             "label": "Reference mix",
             **({"track": ref_slug} if ref_slug else {}),
             "baseline": True,
-            "cells": {"date": "—", "mix": "1.00", "edit": "1.00", "score": "1.00", "seeds": "—", "time": "—", "tokens": "—", "cost": "—"},
+            "cells": {"date": "—", "mix": "1.00", "edit": "1.00", "score": "1.00", "seeds": "—", "time": "—", "tokens": "—", "cost": "—", "log": "—"},
         },
         {
             "label": "“Defaced” mix for benchmark",
             **({"track": def_slug} if def_slug else {}),
             "baseline": True,
             "divider_after": True,
-            "cells": {"date": "—", "mix": "0.00", "edit": "0.00", "score": "0.00", "seeds": "—", "time": "—", "tokens": "—", "cost": "—"},
+            "cells": {"date": "—", "mix": "0.00", "edit": "0.00", "score": "0.00", "seeds": "—", "time": "—", "tokens": "—", "cost": "—", "log": "—"},
         },
     ]
 
@@ -840,6 +844,7 @@ def build_continuo_table(summary, tracks, run_rows_by_label=None, transcript_sta
         has_all_tasks = all(k in t_scores for k in task_keys)
         overall_str = f"{r['score']:.2f}" if (has_all_tasks and isinstance(r.get("score"), (int, float))) else "—"
 
+        links = transcript_links.get(r["label"]) or {}
         row = {
             "label": _short_setup(r),
             **({"track": slug} if slug else {}),
@@ -852,9 +857,10 @@ def build_continuo_table(summary, tracks, run_rows_by_label=None, transcript_sta
                 "time": _fmt_time(wall_s),
                 "tokens": _fmt_tokens(toks),
                 "cost": _fmt_cost(cost, estimated=est_cost),
+                "log": {"text": "Log", "href": links["index"]} if links.get("index") else "—",
             },
         }
-        takes = _seed_takes(run_rows_by_label.get(r["label"]), seed_stats=t_stats.get("seeds"))
+        takes = _seed_takes(run_rows_by_label.get(r["label"]), seed_stats=t_stats.get("seeds"), seed_logs=links.get("seeds"))
         if takes:
             row["takes"] = takes
         rows.append(row)
@@ -873,6 +879,7 @@ def build_continuo_table(summary, tracks, run_rows_by_label=None, transcript_sta
             {"key": "time", "label": "Time", "align": "right"},
             {"key": "tokens", "label": "Tokens", "align": "right"},
             {"key": "cost", "label": "Cost", "align": "right"},
+            {"key": "log", "label": "Log", "align": "right"},
         ],
         "rows": rows,
     }
@@ -920,21 +927,41 @@ def sync_continuo_table(url=DEFAULT_URL, share=CONTINUO_SHARE):
         summary = json.loads(r.read())
     with urllib.request.urlopen(urllib.request.Request(f"{c_url}/{CONTINUO_USER}/{share}/tracks", headers=AGENT)) as r:
         tracks = json.loads(r.read()).get("tracks", [])
+    parsed = urllib.parse.urlparse(url)
+    origin = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else ""
     run_rows = {}
     t_stats = {}
+    t_links = {}
     for run in summary.get("series") or []:
-        q = urllib.parse.urlencode({"label": run["label"]})
+        label = run["label"]
+        q = urllib.parse.urlencode({"label": label})
         try:
             with urllib.request.urlopen(urllib.request.Request(f"{url}?{q}", headers=AGENT)) as r:
-                run_rows[run["label"]] = json.loads(r.read()).get("rows", [])
+                run_rows[label] = json.loads(r.read()).get("rows", [])
         except Exception:
             pass
+        if origin:
+            try:
+                items = [it for it in fetch_transcripts(url, label) if it.get("split", "public") == "public"]
+            except Exception:
+                items = []
+            if items:
+                enc_label = urllib.parse.quote(label, safe="")
+                seed_urls = {}
+                for it in items:
+                    if it.get("task") != "mix-master":
+                        continue
+                    inst = it["instance"]
+                    m = re.search(r"-(\d+)$", inst)
+                    idx = int(m.group(1)) if m else len(seed_urls)
+                    seed_urls[idx] = f"{origin}/transcripts/{enc_label}/mix-master/{urllib.parse.quote(inst, safe='')}"
+                t_links[label] = {"index": f"{origin}/transcripts/{enc_label}", "seeds": seed_urls}
         per_try = run.get("per_try") or {}
         if any(not (isinstance(v.get("cost_usd"), (int, float)) and v["cost_usd"] >= 0) for v in per_try.values()):
             stats = _backfill_transcript_stats(url, run)
             if stats:
-                t_stats[run["label"]] = stats
-    payload = build_continuo_table(summary, tracks, run_rows, t_stats)
+                t_stats[label] = stats
+    payload = build_continuo_table(summary, tracks, run_rows, t_stats, t_links)
     req = urllib.request.Request(
         f"{c_url}/api/v1/shares/{share}/table",
         data=json.dumps(payload).encode(),
