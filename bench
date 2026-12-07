@@ -662,6 +662,8 @@ def publish_audio(label, url, token, src_dir=None, share=CONTINUO_SHARE):
 
 
 _APPS = {"claude": "Claude Code", "agy": "Antigravity", "codex": "Codex", "gemini": "Gemini CLI", "ollama": "Ollama"}
+_TOOLS = {"arc": "Arc", "reaper": "REAPER", "bare": "Python + ffmpeg"}
+_EFFORTS = {"minimal", "low", "medium", "high", "xhigh", "max", "adaptive"}
 _DISPLAY_TZ = ZoneInfo("America/Los_Angeles")
 
 
@@ -669,20 +671,23 @@ def _slugify(text):
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
 
 
+def _format_model(raw_model):
+    """Artificial Analysis model label with reasoning effort in parentheses, e.g. 'Gemini 4 Neon (high)'."""
+    dotted = re.sub(r"(\d)-(?=\d)", r"\1.", raw_model)
+    tokens = [w for w in re.split(r"[-:]", dotted) if w]
+    effort = tokens.pop().lower() if len(tokens) > 1 and tokens[-1].lower() in _EFFORTS else None
+    words = ["GPT" if w.lower() == "gpt" else w[:1].upper() + w[1:] for w in tokens]
+    model = " ".join(words)
+    return f"{model} ({effort})" if effort else model
+
+
 def _short_setup(run):
     app, _, raw_model = run["side"].partition(":")
     app_name = _APPS.get(app, app)
-    dotted = re.sub(r"(\d)-(?=\d)", r"\1.", raw_model)
-    words = ["GPT" if w == "gpt" else w[:1].upper() + w[1:] for w in re.split(r"[-:]", dotted) if w]
-    model = " ".join(words)
-    model = re.sub(r"^Claude\s+", "", model)
-    model = re.sub(r"^Gemini\s+\d+(?:\.\d+)?\s+", "", model)
-    model = re.sub(r"\s+(?:Low|Medium|High|Xhigh)$", "", model)
+    model = _format_model(raw_model)
     backend = run.get("backend", "")
-    prefix = ("Arc with " if backend == "arc"
-              else ("Vanilla " if backend == "bare"
-                    else ("REAPER with " if backend == "reaper" else f"{backend} ")))
-    return f"{prefix}{app_name} + {model}"
+    tool = _TOOLS.get(backend, backend)
+    return f"{model} · {app_name} · {tool}"
 
 
 def _short_date(at_iso, show_year=False):
@@ -841,13 +846,13 @@ def build_continuo_table(summary, tracks, run_rows_by_label=None, transcript_sta
     base_ver = f"v{latest_v}"
     rows = [
         {
-            "label": "Reference mix",
+            "label": "Human reference",
             **({"track": ref_slug} if ref_slug else {}),
             "baseline": True,
             "cells": {"date": "—", "mix": "1.00", "edit": "1.00", "score": "1.00", "seeds": "—", "time": "—", "tokens": "—", "cost": "—", "version": base_ver, "log": "—"},
         },
         {
-            "label": "Naive stem bounce",
+            "label": "Unmixed stems",
             **({"track": def_slug} if def_slug else {}),
             "baseline": True,
             "divider_after": True,
@@ -940,9 +945,9 @@ def build_continuo_table(summary, tracks, run_rows_by_label=None, transcript_sta
             {"key": "edit", "label": "Edit", "align": "right"},
             {"key": "score", "label": "Overall", "align": "right", "bold": True},
             {"key": "seeds", "label": "Seeds", "align": "right"},
-            {"key": "time", "label": "Time", "align": "right"},
-            {"key": "tokens", "label": "Tokens", "align": "right"},
-            {"key": "cost", "label": "Cost", "align": "right"},
+            {"key": "time", "label": "Time / Task", "align": "right"},
+            {"key": "tokens", "label": "Tokens / Task", "align": "right"},
+            {"key": "cost", "label": "Cost / Task", "align": "right"},
             {"key": "version", "label": "Version", "align": "right"},
             {"key": "log", "label": "Log", "align": "right"},
         ],
