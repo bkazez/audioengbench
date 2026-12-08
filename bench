@@ -681,13 +681,36 @@ def _format_model(raw_model):
     return f"{model} ({effort})" if effort else model
 
 
+_TASK_COLS = {"mix-master": "Mix", "edit": "Edit", "reverb": "Reverb", "reverb-match": "Reverb"}
+
+
+def _base_model(raw_model):
+    tokens = [w.lower() for w in re.split(r"[-:]", raw_model) if w]
+    if len(tokens) > 1 and tokens[-1] in _EFFORTS:
+        tokens.pop()
+    return "-".join(tokens)
+
+
+def _drop_superseded_harnesses(series):
+    """Drop older Gemini CLI runs when Antigravity covers the same (model, backend) at the same version."""
+    agy_keys = {
+        (_bench_version(r), _base_model(r["side"].partition(":")[2]), r.get("backend", ""))
+        for r in series if r["side"].startswith("agy:")
+    }
+    return [
+        r for r in series
+        if not (r["side"].startswith("gemini:")
+                and (_bench_version(r), _base_model(r["side"].partition(":")[2]), r.get("backend", "")) in agy_keys)
+    ]
+
+
 def _short_setup(run):
     app, _, raw_model = run["side"].partition(":")
     app_name = _APPS.get(app, app)
     model = _format_model(raw_model)
     backend = run.get("backend", "")
     tool = _TOOLS.get(backend, backend)
-    return f"{model} · {app_name} · {tool}"
+    return f"{tool} · {model}, {app_name}"
 
 
 def _short_date(at_iso, show_year=False):
@@ -820,7 +843,7 @@ def build_continuo_table(summary, tracks, run_rows_by_label=None, transcript_sta
     run_rows_by_label = run_rows_by_label or {}
     transcript_stats = transcript_stats or {}
     transcript_links = transcript_links or {}
-    series = summary.get("series") or summary.get("latest") or []
+    series = _drop_superseded_harnesses(summary.get("series") or summary.get("latest") or [])
     task_keys = list((summary.get("tasks") or TASKS).keys())
     latest_v = max([BENCH_VERSION, *(_bench_version(r) for r in series)])
     ranked = sorted(
@@ -844,19 +867,20 @@ def build_continuo_table(summary, tracks, run_rows_by_label=None, transcript_sta
             used.add(s)
 
     base_ver = f"v{latest_v}"
+    task_col_keys = [(k, "mix" if k == "mix-master" else k) for k in task_keys]
     rows = [
         {
             "label": "Human reference",
             **({"track": ref_slug} if ref_slug else {}),
             "baseline": True,
-            "cells": {"date": "—", "mix": "1.00", "edit": "1.00", "score": "1.00", "seeds": "—", "time": "—", "tokens": "—", "cost": "—", "version": base_ver, "log": "—"},
+            "cells": {"date": "—", **{ck: "1.00" for _, ck in task_col_keys}, "score": "1.00", "seeds": "—", "time": "—", "tokens": "—", "cost": "—", "version": base_ver, "log": "—"},
         },
         {
             "label": "Unmixed stems",
             **({"track": def_slug} if def_slug else {}),
             "baseline": True,
             "divider_after": True,
-            "cells": {"date": "—", "mix": "0.00", "edit": "0.00", "score": "0.00", "seeds": "—", "time": "—", "tokens": "—", "cost": "—", "version": base_ver, "log": "—"},
+            "cells": {"date": "—", **{ck: "0.00" for _, ck in task_col_keys}, "score": "0.00", "seeds": "—", "time": "—", "tokens": "—", "cost": "—", "version": base_ver, "log": "—"},
         },
     ]
 
@@ -912,8 +936,7 @@ def build_continuo_table(summary, tracks, run_rows_by_label=None, transcript_sta
             **({"muted": True} if is_old else {}),
             "cells": {
                 "date": date_str,
-                "mix": fmt_task_score("mix-master"),
-                "edit": fmt_task_score("edit"),
+                **{ck: fmt_task_score(tk) for tk, ck in task_col_keys},
                 "score": overall_str,
                 "seeds": seeds_str,
                 "time": _fmt_time(wall_s),
@@ -938,11 +961,10 @@ def build_continuo_table(summary, tracks, run_rows_by_label=None, transcript_sta
         "title": "AudioEngBench",
         "sync": True,
         "play_label": "Task 1",
-        "cta": "Get your own wildly customizable lossless player at",
+        "cta": "Get your own gapless lossless audio player at",
         "columns": [
             {"key": "date", "label": "Date", "slot": "lead"},
-            {"key": "mix", "label": "Mix", "align": "right"},
-            {"key": "edit", "label": "Edit", "align": "right"},
+            *[{"key": ck, "label": _TASK_COLS.get(tk, tk.replace("-", " ").title()), "align": "right"} for tk, ck in task_col_keys],
             {"key": "score", "label": "Overall", "align": "right", "bold": True},
             {"key": "seeds", "label": "Seeds", "align": "right"},
             {"key": "time", "label": "Time / Task", "align": "right"},
