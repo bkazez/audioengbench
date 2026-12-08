@@ -638,14 +638,14 @@ def publish_audio(label, url, token, src_dir=None, share=CONTINUO_SHARE):
     base = Path(src_dir) if src_dir else (ROOT / label)
     uploaded = {}
     continuo_url = f"{c_url}/{CONTINUO_USER}/{share}"
-    embed_url = f"{c_url}/embed/{CONTINUO_USER}/{share}?layout=table&theme=dark&sync=1"
+    embed_url = f"{c_url}/embed/{CONTINUO_USER}/{share}?layout=table&theme=dark&sync=1&header=0"
     for task, mod in sorted(TASKS.items()):
         candidates = sorted((base / task).glob(f"*/session/{mod.DELIVER}")) if (base / task).exists() else []
         if not candidates:
             continue
         names = []
         for idx, wav_path in enumerate(candidates):
-            suffix = f" T{idx + 1} (seed {idx})" if len(candidates) > 1 else ""
+            suffix = f" T{idx + 1} (Trial {idx + 1})" if len(candidates) > 1 else ""
             fname = f"{label} ({task}){suffix}.wav"
             res = upload_continuo_wav(c_url, c_tok, share, wav_path, fname)
             names.append(res.get("filename", fname))
@@ -662,7 +662,8 @@ def publish_audio(label, url, token, src_dir=None, share=CONTINUO_SHARE):
 
 
 _APPS = {"claude": "Claude Code", "agy": "Antigravity", "codex": "Codex", "gemini": "Gemini CLI", "ollama": "Ollama"}
-_TOOLS = {"arc": "Arc", "reaper": "REAPER", "bare": "No DAW"}
+_SHORT_APPS = {"claude": "Claude", "agy": "Antigravity", "codex": "Codex", "gemini": "Gemini CLI", "ollama": "Ollama"}
+_TOOLS = {"arc": "Arc", "reaper": "REAPER", "bare": "Bare"}
 _EFFORTS = {"minimal", "low", "medium", "high", "xhigh", "max", "adaptive"}
 _DISPLAY_TZ = ZoneInfo("America/Los_Angeles")
 
@@ -702,6 +703,17 @@ def _drop_superseded_harnesses(series):
         if not (r["side"].startswith("gemini:")
                 and (_bench_version(r), _base_model(r["side"].partition(":")[2]), r.get("backend", "")) in agy_keys)
     ]
+
+
+def _row_labels(run):
+    """Primary condition label + detail sublabel: 'Arc + Antigravity' / 'Gemini 4 Neon (high)', 'Bare Claude' / 'Claude Opus 5.5'."""
+    app, _, raw_model = run["side"].partition(":")
+    short_app = _SHORT_APPS.get(app, _APPS.get(app, app))
+    model = _format_model(raw_model)
+    backend = run.get("backend", "")
+    tool = _TOOLS.get(backend, backend)
+    primary = f"Bare {short_app}" if backend == "bare" else f"{tool} + {short_app}"
+    return primary, model
 
 
 def _short_setup(run):
@@ -815,7 +827,8 @@ def _seed_takes(run_rows, task="mix-master", seed_stats=None, seed_logs=None):
         if not (isinstance(cost, (int, float)) and cost >= 0) and extra.get("cost_usd"):
             cost, est = extra["cost_usd"], True
         log_href = seed_logs.get(i)
-        takes[f"seed {i}"] = {
+        takes[f"Trial {i + 1}"] = {
+            "label": f"Trial {i + 1}",
             "mix": f"{comp['score']:.2f}" if comp else "—",
             "edit": "—",
             "score": "—",
@@ -892,17 +905,18 @@ def build_continuo_table(summary, tracks, run_rows_by_label=None, transcript_sta
 
     rows = [
         {
-            "label": "Human mix",
+            "label": "Reference human mix",
             **({"track": ref_slug} if ref_slug else {}),
             "baseline": True,
-            "cells": {"score": "1.00", "cost": "—"},
+            "cells": {"score": "", "cost": ""},
         },
         {
-            "label": "Unmixed stems",
+            "label": "Unmixed inputs",
+            "sublabel": "Raw stems given to the benchmark",
             **({"track": def_slug} if def_slug else {}),
             "baseline": True,
             "divider_after": True,
-            "cells": {"score": "0.00", "cost": "—"},
+            "cells": {"score": "", "cost": ""},
         },
     ]
 
@@ -931,14 +945,11 @@ def build_continuo_table(summary, tracks, run_rows_by_label=None, transcript_sta
         slug = _match_track_slug(r, date_str, tracks, used)
         if slug:
             used.add(slug)
-        app, _, raw_model = r["side"].partition(":")
-        app_name = _APPS.get(app, app)
-        model = _format_model(raw_model)
         backend = r.get("backend", "")
-        tool = _TOOLS.get(backend, backend)
+        primary, sublabel = _row_labels(r)
         row = {
-            "label": tool,
-            "sublabel": f"{model} · {app_name}",
+            "label": primary,
+            "sublabel": sublabel,
             **({"accent": True} if backend == "arc" else {}),
             **({"track": slug} if slug else {}),
             "cells": {
@@ -949,13 +960,18 @@ def build_continuo_table(summary, tracks, run_rows_by_label=None, transcript_sta
         raw_takes = _seed_takes(run_rows_by_label.get(r["label"]), seed_stats=t_stats.get("seeds"), seed_logs=(transcript_links.get(r["label"]) or {}).get("seeds"))
         if raw_takes:
             row["takes"] = {
-                tk_name: {"score": tk_cells.get("mix", "—"), "cost": tk_cells.get("cost", "—")}
+                tk_name: {
+                    "label": tk_cells.get("label", tk_name),
+                    "score": tk_cells.get("mix", "—"),
+                    "cost": tk_cells.get("cost", "—"),
+                }
                 for tk_name, tk_cells in raw_takes.items()
             }
         rows.append(row)
 
     return {
-        "title": "AudioEngBench",
+        "hide_header": True,
+        "take_unit": "trial",
         "sync": True,
         "play_label": "Listen",
         "cta": "Get your own gapless lossless audio player at",
