@@ -706,13 +706,13 @@ def _drop_superseded_harnesses(series):
 
 
 def _row_labels(run):
-    """Primary condition label + detail sublabel: 'Arc + Antigravity' / 'Gemini 4 Neon (high)', 'Claude By Itself' / 'Claude Opus 5.5'."""
+    """Primary condition label + detail sublabel: 'Arc + Antigravity' / 'Gemini 4 Neon (high)', 'Vanilla Claude' / 'Claude Opus 5.5'."""
     app, _, raw_model = run["side"].partition(":")
     short_app = _SHORT_APPS.get(app, _APPS.get(app, app))
     model = _format_model(raw_model)
     backend = run.get("backend", "")
     tool = _TOOLS.get(backend, backend)
-    primary = f"{short_app} By Itself" if backend == "bare" else f"{tool} + {short_app}"
+    primary = f"Vanilla {short_app}" if backend == "bare" else f"{tool} + {short_app}"
     return primary, model
 
 
