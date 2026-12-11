@@ -663,7 +663,7 @@ def publish_audio(label, url, token, src_dir=None, share=CONTINUO_SHARE):
 
 _APPS = {"claude": "Claude Code", "agy": "Antigravity", "codex": "Codex", "gemini": "Gemini CLI", "ollama": "Ollama"}
 _SHORT_APPS = {"claude": "Claude", "agy": "Antigravity", "codex": "Codex", "gemini": "Gemini CLI", "ollama": "Ollama"}
-_TOOLS = {"arc": "Arc", "reaper": "REAPER", "bare": "Bare"}
+_TOOLS = {"arc": "Continuo", "reaper": "REAPER", "bare": "Bare"}
 _EFFORTS = {"minimal", "low", "medium", "high", "xhigh", "max", "adaptive"}
 _DISPLAY_TZ = ZoneInfo("America/Los_Angeles")
 
@@ -706,7 +706,7 @@ def _drop_superseded_harnesses(series):
 
 
 def _row_labels(run):
-    """Primary condition label + detail sublabel: 'Arc + Antigravity' / 'Gemini 4 Neon (high)', 'Vanilla Claude' / 'Claude Opus 5.5'."""
+    """Primary condition label + detail sublabel: 'Continuo + Antigravity' / 'Gemini 4 Neon (high)', 'Vanilla Claude' / 'Claude Opus 5.5'."""
     app, _, raw_model = run["side"].partition(":")
     short_app = _SHORT_APPS.get(app, _APPS.get(app, app))
     model = _format_model(raw_model)
@@ -855,7 +855,7 @@ def build_continuo_table(summary, tracks, run_rows_by_label=None, transcript_sta
     """Build Continuo's PUT /api/v1/shares/:slug/table payload from /api/benchmark data.
     Shows one clean, musician-accessible latest-version table (baselines + latest runs with
     score bars, cost, and lossless playback); per-task breakdown, seeds, versions, and older
-    runs live in the expandable Detailed benchmark results table on impulsearc.com/arc/benchmark/."""
+    runs live in the expandable Detailed benchmark results table on continuo.fm/benchmark/."""
     run_rows_by_label = run_rows_by_label or {}
     transcript_stats = transcript_stats or {}
     transcript_links = transcript_links or {}
