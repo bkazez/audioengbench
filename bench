@@ -63,7 +63,7 @@ HELDOUT = Path(os.environ.get(
     "AUDIOENGBENCH_HELDOUT",
     str(_LEGACY_HELDOUT if _LEGACY_HELDOUT.exists() else DATA_DIR / "heldout-key"),
 )).expanduser()
-DEFAULT_URL = os.environ.get("AUDIOENGBENCH_URL", "https://bench.impulsearc.com/api/benchmark")
+DEFAULT_URL = os.environ.get("AUDIOENGBENCH_URL", "https://bench.continuo.fm/api/benchmark")
 TOKEN_FILE = Path("~/Projects/credentials/impulsearc/audioengbench-publish-token.txt").expanduser()
 CONTINUO_ENV = Path("~/Projects/continuo/.env.local").expanduser()
 CONTINUO_SHARE = os.environ.get("AUDIOENGBENCH_CONTINUO_SHARE", "audioengbench-results")
@@ -779,7 +779,7 @@ def _match_track_slug(run, date_label, tracks, used):
                 return slug
     date_tok = _slugify(date_label)
     backend = run.get("backend", "")
-    backend_toks = ["arc"] if backend == "arc" else (["vanilla", "bare"] if backend == "bare" else [backend])
+    backend_toks = ["arc", "continuo"] if backend == "arc" else (["vanilla", "bare"] if backend == "bare" else [backend])
     model_toks = [w for w in re.split(r"[^a-z0-9]+", run["side"].partition(":")[2].lower()) if w and w != "claude"]
     best_slug, best_score = None, 0
     for t in tracks:
@@ -789,7 +789,7 @@ def _match_track_slug(run, date_label, tracks, used):
         hay = _slugify(f"{slug} {t.get('title', '')}")
         if date_tok not in hay or not any(b in hay for b in backend_toks):
             continue
-        if backend != "arc" and "arc" in hay.split("-"):
+        if backend != "arc" and any(b in hay.split("-") for b in ("arc", "continuo")):
             continue
         hits = sum(1 for m in model_toks if m in hay)
         if hits > best_score:
